@@ -17,7 +17,9 @@ from langchain.agents import create_agent
 from langchain.agents.middleware.types import ExtendedModelResponse, ModelRequest, ModelResponse
 from langchain_core.exceptions import ContextOverflowError
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, RemoveMessage, SystemMessage, ToolMessage, get_notification_metadata
+from langchain_core.tools import tool
 from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.graph.message import add_messages
 
 from deepagents.backends.composite import CompositeBackend
 from deepagents.backends.filesystem import FilesystemBackend
@@ -2716,6 +2718,273 @@ async def test_truncate_async_works() -> None:
 
     first_ai_msg = cleaned_messages[0]
     assert first_ai_msg.tool_calls[0]["args"]["content"] == "x" * 20 + "...(argument truncated)"
+
+
+# -----------------------------------------------------------------------------
+# Argument truncation right after a write, saved to state
+# -----------------------------------------------------------------------------
+
+_LARGE_ARG = "x" * 200
+_ARG_STUB = "x" * 20 + "...(argument truncated)"
+
+
+def _write_turn(
+    *,
+    status: str | None = "success",
+    message_id: str | None = "a1",
+    name: str = "write_file",
+) -> list[BaseMessage]:
+    """Build a user turn, a large file-tool call, and its result.
+
+    Args:
+        status: Status of the tool result, or `None` to leave the call pending.
+        message_id: Id of the `AIMessage` holding the tool call.
+        name: Name of the called tool.
+    """
+    args = {"file_path": "/test.txt", "content": _LARGE_ARG}
+    if name == "edit_file":
+        args = {"file_path": "/test.txt", "old_string": "old", "new_string": _LARGE_ARG}
+    messages: list[BaseMessage] = [
+        HumanMessage(content="Write a file", id="h1"),
+        AIMessage(content="", id=message_id, tool_calls=[{"id": "tc1", "name": name, "args": args}]),
+    ]
+    if status is not None:
+        messages.append(ToolMessage(content="Updated file /test.txt", tool_call_id="tc1", id="t1", status=status))
+    return messages
+
+
+def _after_write_middleware(**settings: Any) -> SummarizationMiddleware:
+    return SummarizationMiddleware(
+        model=make_mock_model(),
+        backend=MockBackend(),
+        trigger=("messages", 100),
+        truncate_args_settings={"when": "after_write", "max_length": 100, **settings},
+    )
+
+
+def _large_arg(message: BaseMessage) -> str:
+    assert isinstance(message, AIMessage)
+    args = message.tool_calls[0]["args"]
+    return args["content"] if "content" in args else args["new_string"]
+
+
+@pytest.mark.parametrize("name", ["write_file", "edit_file"])
+@pytest.mark.parametrize("settings", [{}, {"trigger": ("messages", 100), "keep": ("messages", 50)}], ids=["no_trigger", "trigger_not_reached"])
+def test_after_write_truncation_sends_and_saves_stub(name: str, settings: dict[str, Any]) -> None:
+    messages = _write_turn(name=name)
+
+    result, request = call_wrap_model_call(_after_write_middleware(**settings), {"messages": messages}, make_mock_runtime())
+
+    assert request is not None
+    assert _large_arg(request.messages[1]) == _ARG_STUB
+    assert isinstance(result, ExtendedModelResponse)
+    assert result.command is not None
+    saved = result.command.update["messages"]
+    assert [m.id for m in saved] == ["a1"]
+    assert saved[0] == request.messages[1]
+    assert _large_arg(messages[1]) == _LARGE_ARG
+
+
+async def test_after_write_truncation_sends_and_saves_stub_async() -> None:
+    result, request = await call_awrap_model_call(_after_write_middleware(), {"messages": _write_turn()}, make_mock_runtime())
+
+    assert request is not None
+    assert _large_arg(request.messages[1]) == _ARG_STUB
+    assert isinstance(result, ExtendedModelResponse)
+    assert result.command is not None
+    assert result.command.update["messages"] == [request.messages[1]]
+
+
+def test_after_write_truncation_sends_identical_message_on_later_requests() -> None:
+    middleware = _after_write_middleware()
+    messages = _write_turn()
+    first, first_request = call_wrap_model_call(middleware, {"messages": messages}, make_mock_runtime())
+    assert isinstance(first, ExtendedModelResponse)
+    assert first.command is not None
+    assert first_request is not None
+
+    state_messages = add_messages(messages, [*first.command.update["messages"], AIMessage(content="Done", id="a2")])
+    second, second_request = call_wrap_model_call(middleware, {"messages": state_messages}, make_mock_runtime())
+
+    assert [m.id for m in state_messages] == ["h1", "a1", "t1", "a2"]
+    assert second_request is not None
+    assert second_request.messages[1] == first_request.messages[1]
+    assert isinstance(second, AIMessage)
+
+
+def test_after_write_truncation_keeps_failed_write_arguments() -> None:
+    result, request = call_wrap_model_call(_after_write_middleware(), {"messages": _write_turn(status="error")}, make_mock_runtime())
+
+    assert request is not None
+    assert _large_arg(request.messages[1]) == _LARGE_ARG
+    assert isinstance(result, AIMessage)
+
+
+def test_after_write_truncation_leaves_pending_tool_call() -> None:
+    result, request = call_wrap_model_call(_after_write_middleware(), {"messages": _write_turn(status=None)}, make_mock_runtime())
+
+    assert request is not None
+    assert _large_arg(request.messages[1]) == _LARGE_ARG
+    assert isinstance(result, AIMessage)
+
+
+def test_after_write_truncation_waits_for_every_result_of_a_message() -> None:
+    """A message is rewritten once, so it waits until all of its tool calls have results."""
+    middleware = _after_write_middleware()
+    calls = [{"id": tcid, "name": "write_file", "args": {"file_path": f"/{tcid}.txt", "content": _LARGE_ARG}} for tcid in ("ok", "failed", "late")]
+    messages: list[BaseMessage] = [
+        HumanMessage(content="Write three files", id="h1"),
+        AIMessage(content="", id="a1", tool_calls=calls),
+        ToolMessage(content="Updated file /ok.txt", tool_call_id="ok", id="t1"),
+        ToolMessage(content="Error: permission denied", tool_call_id="failed", id="t2", status="error"),
+    ]
+
+    partial, partial_request = call_wrap_model_call(middleware, {"messages": messages}, make_mock_runtime())
+    messages.append(ToolMessage(content="Updated file /late.txt", tool_call_id="late", id="t3"))
+    complete, complete_request = call_wrap_model_call(middleware, {"messages": messages}, make_mock_runtime())
+
+    assert isinstance(partial, AIMessage)
+    assert partial_request is not None
+    assert partial_request.messages[1] == messages[1]
+    assert isinstance(complete, ExtendedModelResponse)
+    assert complete_request is not None
+    sent = complete_request.messages[1]
+    assert isinstance(sent, AIMessage)
+    assert [call["args"]["content"] for call in sent.tool_calls] == [_ARG_STUB, _LARGE_ARG, _ARG_STUB]
+
+
+def test_after_write_truncation_leaves_message_without_id() -> None:
+    """A message that cannot be replaced by id in state is sent unchanged."""
+    result, request = call_wrap_model_call(_after_write_middleware(), {"messages": _write_turn(message_id=None)}, make_mock_runtime())
+
+    assert request is not None
+    assert _large_arg(request.messages[1]) == _LARGE_ARG
+    assert isinstance(result, AIMessage)
+
+
+def test_after_write_truncation_saves_state_message_under_existing_summary() -> None:
+    """The saved copy keeps what the summary view strips, and the summary cutoff still resolves."""
+    thinking = {"type": "thinking", "thinking": "plan", "signature": "sig"}
+    write = AIMessage(
+        content=[thinking, {"type": "text", "text": "Writing"}],
+        id="a1",
+        response_metadata={"model_provider": "anthropic"},
+        tool_calls=[{"id": "tc1", "name": "write_file", "args": {"file_path": "/test.txt", "content": _LARGE_ARG}}],
+    )
+    messages: list[BaseMessage] = [
+        HumanMessage(content="Old request", id="h0"),
+        AIMessage(content="Old reply", id="a0"),
+        HumanMessage(content="Write a file", id="h1"),
+        write,
+        ToolMessage(content="Updated file /test.txt", tool_call_id="tc1", id="t1"),
+    ]
+    event: SummarizationEvent = {
+        "cutoff_index": 2,
+        "cutoff_message_id": "h1",
+        "summary_message": HumanMessage(content="summary"),
+        "file_path": None,
+        "created_at_index": 5,
+    }
+    state = {"messages": messages, "_summarization_event": event}
+
+    result, request = call_wrap_model_call(_after_write_middleware(), state, make_mock_runtime())
+
+    assert request is not None
+    assert [m.id for m in request.messages[1:]] == ["h1", "a1", "t1"]
+    assert request.messages[2].content == [{"type": "text", "text": "Writing"}]
+    assert _large_arg(request.messages[2]) == _ARG_STUB
+    assert isinstance(result, ExtendedModelResponse)
+    assert result.command is not None
+    saved = result.command.update["messages"]
+    assert saved[0].content == write.content
+    assert _large_arg(saved[0]) == _ARG_STUB
+
+    state_messages = add_messages(messages, saved)
+    assert [m.id for m in state_messages] == ["h0", "a0", "h1", "a1", "t1"]
+    assert SummarizationMiddleware._apply_event_to_messages(state_messages, event) == request.messages
+
+
+def test_after_write_truncation_is_saved_with_a_new_summary() -> None:
+    middleware = SummarizationMiddleware(
+        model=make_mock_model(),
+        backend=MockBackend(),
+        trigger=("messages", 5),
+        keep=("messages", 2),
+        truncate_args_settings={"when": "after_write", "max_length": 100},
+    )
+    messages = [HumanMessage(content="Earlier request", id="h0"), AIMessage(content="Earlier reply", id="a0"), *_write_turn()]
+
+    result, _ = call_wrap_model_call(middleware, {"messages": messages}, make_mock_runtime())
+
+    assert isinstance(result, ExtendedModelResponse)
+    assert result.command is not None
+    update = result.command.update
+    assert update["_summarization_event"] is not None
+    assert [m.id for m in update["messages"]] == ["a1"]
+    assert _large_arg(update["messages"][0]) == _ARG_STUB
+
+
+@pytest.mark.parametrize("when", [None, "on_trigger"])
+def test_on_trigger_truncation_is_not_saved(when: str | None) -> None:
+    """Without `when="after_write"`, a recent write stays whole and nothing is written to state."""
+    settings: dict[str, Any] = {"trigger": ("messages", 5), "keep": ("messages", 2), "max_length": 100}
+    if when is not None:
+        settings["when"] = when
+    middleware = SummarizationMiddleware(
+        model=make_mock_model(),
+        backend=MockBackend(),
+        trigger=("messages", 100),
+        truncate_args_settings=settings,
+    )
+    recent = _write_turn()
+    old = [*recent, AIMessage(content="Done", id="a2"), HumanMessage(content="Next", id="h2"), AIMessage(content="Reply", id="a3")]
+
+    recent_result, recent_request = call_wrap_model_call(middleware, {"messages": recent}, make_mock_runtime())
+    old_result, old_request = call_wrap_model_call(middleware, {"messages": old}, make_mock_runtime())
+
+    assert recent_request is not None
+    assert _large_arg(recent_request.messages[1]) == _LARGE_ARG
+    assert isinstance(recent_result, AIMessage)
+    assert old_request is not None
+    assert _large_arg(old_request.messages[1]) == _ARG_STUB
+    assert isinstance(old_result, AIMessage)
+
+
+def test_truncate_args_settings_rejects_unknown_when() -> None:
+    with pytest.raises(ValueError, match="when"):
+        SummarizationMiddleware(
+            model=make_mock_model(),
+            backend=MockBackend(),
+            truncate_args_settings={"when": "sometimes"},
+        )
+
+
+def test_after_write_truncation_replaces_the_message_in_agent_state() -> None:
+    """Through the graph, the model never receives the full argument and state keeps one copy."""
+    written: list[str] = []
+
+    @tool
+    def write_file(file_path: str, content: str) -> str:
+        """Write a file."""
+        written.append(content)
+        return f"Updated file {file_path}"
+
+    call = {"id": "tc1", "name": "write_file", "args": {"file_path": "/test.txt", "content": _LARGE_ARG}}
+    replies = [AIMessage(content="", tool_calls=[call]), AIMessage(content="Done"), AIMessage(content="Still done")]
+    model = GenericFakeChatModel(messages=iter(replies))
+    agent = create_agent(model, tools=[write_file], middleware=[_after_write_middleware()], checkpointer=InMemorySaver())
+    config = {"configurable": {"thread_id": "t"}}
+
+    agent.invoke({"messages": [HumanMessage(content="Write a file")]}, config)
+    agent.invoke({"messages": [HumanMessage(content="Anything else?")]}, config)
+
+    assert written == [_LARGE_ARG]
+    second_call, third_call = (history["messages"] for history in model.call_history[1:])
+    assert _large_arg(second_call[1]) == _ARG_STUB
+    assert third_call[1] == second_call[1]
+    state_messages = agent.get_state(config).values["messages"]
+    assert [m.type for m in state_messages] == ["human", "ai", "tool", "ai", "human", "ai"]
+    assert state_messages[1] == second_call[1]
 
 
 # -----------------------------------------------------------------------------
