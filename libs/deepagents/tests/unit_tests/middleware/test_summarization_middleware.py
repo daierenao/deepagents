@@ -2812,6 +2812,29 @@ def test_after_write_truncation_sends_identical_message_on_later_requests() -> N
     assert isinstance(second, AIMessage)
 
 
+def test_after_write_truncation_leaves_an_already_shortened_argument() -> None:
+    """A stub longer than `max_length` is not shortened a second time."""
+    middleware = _after_write_middleware(max_length=10)
+    call = {"id": "tc1", "name": "write_file", "args": {"file_path": "/t.txt", "content": "fifteen chars.."}}
+    messages: list[BaseMessage] = [
+        HumanMessage(content="Write a file", id="h1"),
+        AIMessage(content="", id="a1", tool_calls=[call]),
+        ToolMessage(content="Updated file /t.txt", tool_call_id="tc1", id="t1"),
+    ]
+    first, first_request = call_wrap_model_call(middleware, {"messages": messages}, make_mock_runtime())
+    assert isinstance(first, ExtendedModelResponse)
+    assert first.command is not None
+    assert first_request is not None
+    assert _large_arg(first_request.messages[1]) == "fifteen chars.....(argument truncated)"
+
+    state_messages = add_messages(messages, first.command.update["messages"])
+    second, second_request = call_wrap_model_call(middleware, {"messages": state_messages}, make_mock_runtime())
+
+    assert second_request is not None
+    assert second_request.messages[1] == first_request.messages[1]
+    assert isinstance(second, AIMessage)
+
+
 def test_after_write_truncation_keeps_failed_write_arguments() -> None:
     result, request = call_wrap_model_call(_after_write_middleware(), {"messages": _write_turn(status="error")}, make_mock_runtime())
 

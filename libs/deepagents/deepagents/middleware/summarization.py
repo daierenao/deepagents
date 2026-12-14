@@ -254,17 +254,21 @@ class TruncateArgsSettings(TypedDict, total=False):
         arguments. Which messages count as old moves as the conversation
         grows, so a message already sent in full is later sent shortened,
         which invalidates a provider prompt cache from that message onward.
-    - `"after_write"`: shorten the arguments of a `write_file` or `edit_file`
-        call in the first request after its `ToolMessage` reports success, and
-        save the shortened message to state under the same id. The model
-        never receives the full argument as input and every later request
-        sends the same message, so a provider prompt cache stays valid. A
-        call whose result has `status="error"` keeps its arguments so the
-        model can retry. `trigger` and `keep` are ignored.
+    - `"after_write"`: shorten the `tool_calls` arguments of a `write_file`
+        or `edit_file` call in the first request after its `ToolMessage`
+        reports success, and save the shortened message to state under the
+        same id. Every later request sends the same message, so a provider
+        prompt cache stays valid. A call whose result has `status="error"`
+        keeps its arguments so the model can retry. `trigger` and `keep` are
+        ignored.
 
-        State and checkpoints then hold the shortened `tool_calls` arguments,
-        so anything that reads tool calls from them sees the shortened form.
-        The written content is still in the file.
+        Only `tool_calls` is rewritten. Anything that reads `tool_calls` from
+        state or a checkpoint sees the shortened form. Provider content
+        blocks and `additional_kwargs` keep the full argument, so checkpoints
+        do not shrink for providers that store the call there, and a provider
+        whose request is built from its own content blocks, such as OpenAI on
+        the Responses API, still sends the full argument. The written content
+        is still in the file.
     """
 
     trigger: ContextSize | None
@@ -1326,11 +1330,17 @@ A condensed summary follows:
 
         return len(messages)
 
-    def _truncate_tool_call(self, tool_call: ToolCall) -> ToolCall:
+    def _is_truncated_arg(self, value: str) -> bool:
+        """Return whether `value` has the form `_truncate_tool_call` produces."""
+        return value.endswith(self._truncation_text) and len(value) <= 20 + len(self._truncation_text)
+
+    def _truncate_tool_call(self, tool_call: ToolCall, *, keep_truncated: bool = False) -> ToolCall:
         """Truncate large arguments in a single tool call.
 
         Args:
             tool_call: The tool call dictionary to truncate.
+            keep_truncated: Leave an argument that is already truncated alone, even
+                when the truncated form is itself longer than the limit.
 
         Returns:
             A copy of the tool call with large arguments truncated.
@@ -1341,7 +1351,7 @@ A condensed summary follows:
         modified = False
 
         for key, value in args.items():
-            if isinstance(value, str) and len(value) > self._max_arg_length:
+            if isinstance(value, str) and len(value) > self._max_arg_length and not (keep_truncated and self._is_truncated_arg(value)):
                 truncated_args[key] = value[:20] + self._truncation_text
                 modified = True
             else:
@@ -1472,7 +1482,7 @@ A condensed summary follows:
             if call_id is None or call_id not in statuses:
                 return message
             written = call["name"] in _FILE_WRITE_TOOLS and statuses[call_id] == "success"
-            tool_calls.append(self._truncate_tool_call(call) if written else call)
+            tool_calls.append(self._truncate_tool_call(call, keep_truncated=True) if written else call)
         if tool_calls == message.tool_calls:
             return message
         shortened = message.model_copy()
