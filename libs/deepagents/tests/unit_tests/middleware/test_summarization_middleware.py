@@ -2862,6 +2862,29 @@ def test_after_write_truncation_leaves_message_without_id() -> None:
     assert isinstance(result, AIMessage)
 
 
+def test_after_write_truncation_saves_the_state_message_not_the_request_copy() -> None:
+    """A request-only edit of the message by other middleware is sent but not saved."""
+    messages = _write_turn()
+    edited = messages[1].model_copy(update={"content": "request-only text"})
+    request = make_model_request({"messages": messages}, make_mock_runtime()).override(messages=[messages[0], edited, messages[2]])
+    sent: list[ModelRequest] = []
+
+    def handler(req: ModelRequest) -> "ModelResponse":
+        sent.append(req)
+        return AIMessage(content="Mock response")
+
+    result = _after_write_middleware().wrap_model_call(request, handler)
+
+    assert sent[0].messages[1].content == "request-only text"
+    assert _large_arg(sent[0].messages[1]) == _ARG_STUB
+    assert isinstance(result, ExtendedModelResponse)
+    assert result.command is not None
+    saved = result.command.update["messages"]
+    assert [m.id for m in saved] == ["a1"]
+    assert saved[0].content == ""
+    assert _large_arg(saved[0]) == _ARG_STUB
+
+
 def test_after_write_truncation_saves_state_message_under_existing_summary() -> None:
     """The saved copy keeps what the summary view strips, and the summary cutoff still resolves."""
     thinking = {"type": "thinking", "thinking": "plan", "signature": "sig"}

@@ -1482,25 +1482,27 @@ A condensed summary follows:
     def _truncate_written_args(self, request: ModelRequest) -> tuple[ModelRequest, list[AnyMessage]]:
         """Shorten the arguments of completed file writes when `when` is `"after_write"`.
 
-        Works on the messages from state, before a summarization event is applied,
-        so the saved copies differ from state only in the shortened arguments.
+        Runs before a summarization event is applied, and builds the saved copies
+        from the messages in state, so they differ from state only in the shortened
+        arguments even when the request holds edited copies of those messages.
 
         Args:
-            request: The model request with messages from state.
+            request: The model request to shorten.
 
         Returns:
-            The request with the shortened messages, and those messages to persist
-                in state. They keep their ids so the `add_messages` reducer
-                overwrites the originals.
+            The request with the shortened messages, and the matching state
+                messages to persist. They keep their ids so the `add_messages`
+                reducer overwrites the originals.
         """
         if not self._truncate_args_after_write:
             return request, []
         statuses = {message.tool_call_id: message.status for message in request.messages if isinstance(message, ToolMessage)}
         messages = [self._truncate_written_message(message, statuses) for message in request.messages]
-        shortened = [new for new, old in zip(messages, request.messages, strict=True) if new is not old]
-        if not shortened:
+        shortened_ids = {new.id for new, old in zip(messages, request.messages, strict=True) if new is not old}
+        if not shortened_ids:
             return request, []
-        return request.override(messages=messages), shortened
+        saved = [self._truncate_written_message(message, statuses) for message in request.state.get("messages", []) if message.id in shortened_ids]
+        return request.override(messages=messages), saved
 
     def _offload_inline_media(
         self,
