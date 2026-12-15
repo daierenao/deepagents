@@ -1433,66 +1433,6 @@ async def test_async_tools_passed_to_token_counter_for_summarization() -> None:
     assert all(not isinstance(msg, SystemMessage) for msg in captured_request.messages)
 
 
-@pytest.mark.anyio
-async def test_async_system_message_counts_for_truncate_trigger() -> None:
-    backend = MockBackend()
-    mock_model = make_mock_model()
-    mock_model.ainvoke = AsyncMock(return_value=MagicMock(text="Async summary"))
-
-    def token_counter(messages: list[BaseMessage], *, tools: list[dict[str, Any]] | None = None) -> int:
-        if not any(isinstance(msg, SystemMessage) for msg in messages):
-            msg = "system message not included"
-            raise AssertionError(msg)
-        assert tools is not None
-        return 3
-
-    middleware = SummarizationMiddleware(
-        model=mock_model,
-        backend=backend,
-        trigger=("messages", 100),
-        keep=("messages", 1),
-        truncate_args_settings={
-            "trigger": ("tokens", 3),
-            "keep": ("messages", 1),
-            "max_length": 40,
-            "truncation_text": "...(argument truncated)",
-        },
-        token_counter=token_counter,
-    )
-
-    long_content = "x" * 100
-    messages = [
-        AIMessage(
-            content="write",
-            tool_calls=[{"id": "call-1", "name": "write_file", "args": {"content": long_content}}],
-        ),
-        HumanMessage(content="next"),
-    ]
-    state = cast("AgentState[Any]", {"messages": messages})
-    runtime = make_mock_runtime()
-    request = ModelRequest(
-        model=mock_model,
-        messages=state["messages"],
-        system_message=SystemMessage(content="sys"),
-        runtime=runtime,
-        state=state,
-    )
-
-    captured_request = None
-
-    async def handler(req: ModelRequest) -> ModelResponse:
-        nonlocal captured_request
-        captured_request = req
-        return AIMessage(content="Mock response")
-
-    result = await middleware.awrap_model_call(request, handler)
-
-    assert not isinstance(result, ExtendedModelResponse)
-    assert captured_request is not None
-    truncated_call = captured_request.messages[0].tool_calls[0]
-    assert truncated_call["args"]["content"] == "x" * 20 + "...(argument truncated)"
-
-
 class TestBackendFailureHandling:
     """Tests for backend failure handling - summarization aborts to prevent data loss."""
 
@@ -2000,7 +1940,7 @@ class TestCutoffIndexEdgeCases:
 # -----------------------------------------------------------------------------
 
 
-def test_no_truncation_when_trigger_is_none() -> None:
+def test_no_truncation_when_settings_are_none() -> None:
     """Test that no truncation occurs when truncate_args_settings is None."""
     backend = MockBackend()
     mock_model = make_mock_model()
@@ -2037,687 +1977,6 @@ def test_no_truncation_when_trigger_is_none() -> None:
 
     # Should return ModelResponse (no truncation, no summarization)
     assert not isinstance(result, ExtendedModelResponse)
-
-
-def test_truncate_old_write_file_tool_call() -> None:
-    """Test that old write_file tool calls with large arguments get truncated."""
-    backend = MockBackend()
-    mock_model = make_mock_model()
-
-    middleware = SummarizationMiddleware(
-        model=mock_model,
-        backend=backend,
-        trigger=("messages", 100),  # High threshold, no summarization
-        truncate_args_settings={
-            "trigger": ("messages", 5),
-            "keep": ("messages", 2),
-            "max_length": 100,
-        },
-    )
-
-    large_content = "x" * 200
-
-    messages = [
-        # Old message with write_file tool call (will be cleaned)
-        AIMessage(
-            content="",
-            id="a1",
-            tool_calls=[
-                {
-                    "id": "tc1",
-                    "name": "write_file",
-                    "args": {"file_path": "/test.txt", "content": large_content},
-                }
-            ],
-        ),
-        ToolMessage(content="File written", tool_call_id="tc1", id="t1"),
-        HumanMessage(content="Request 1", id="h1"),
-        AIMessage(content="Response 1", id="a2"),
-        HumanMessage(content="Request 2", id="h2"),
-        AIMessage(content="Response 2", id="a3"),
-    ]
-
-    state = {"messages": messages}
-    runtime = make_mock_runtime()
-
-    result, modified_request = call_wrap_model_call(middleware, state, runtime)
-
-    # Truncation only - returns AIMessage (ModelResponse)
-    assert isinstance(result, AIMessage)
-    assert modified_request is not None
-    # Truncation modifies messages inline
-    cleaned_messages = modified_request.messages
-
-    # Check that the old tool call was cleaned
-    first_ai_msg = cleaned_messages[0]
-    assert isinstance(first_ai_msg, AIMessage)
-    assert len(first_ai_msg.tool_calls) == 1
-    assert first_ai_msg.tool_calls[0]["name"] == "write_file"
-    # Content should be first 20 chars + truncation text
-    assert first_ai_msg.tool_calls[0]["args"]["content"] == "x" * 20 + "...(argument truncated)"
-
-
-def test_truncate_old_edit_file_tool_call() -> None:
-    """Test that old edit_file tool calls with large arguments get truncated."""
-    backend = MockBackend()
-    mock_model = make_mock_model()
-
-    middleware = SummarizationMiddleware(
-        model=mock_model,
-        backend=backend,
-        trigger=("messages", 100),
-        truncate_args_settings={
-            "trigger": ("messages", 5),
-            "keep": ("messages", 2),
-            "max_length": 50,
-        },
-    )
-
-    large_old_string = "a" * 100
-    large_new_string = "b" * 100
-
-    messages = [
-        AIMessage(
-            content="",
-            id="a1",
-            tool_calls=[
-                {
-                    "id": "tc1",
-                    "name": "edit_file",
-                    "args": {
-                        "file_path": "/test.py",
-                        "old_string": large_old_string,
-                        "new_string": large_new_string,
-                    },
-                }
-            ],
-        ),
-        ToolMessage(content="File edited", tool_call_id="tc1", id="t1"),
-        HumanMessage(content="Request 1", id="h1"),
-        AIMessage(content="Response 1", id="a2"),
-        HumanMessage(content="Request 2", id="h2"),
-        AIMessage(content="Response 2", id="a3"),
-    ]
-
-    state = {"messages": messages}
-    runtime = make_mock_runtime()
-
-    result, modified_request = call_wrap_model_call(middleware, state, runtime)
-
-    # Truncation only - returns AIMessage (ModelResponse)
-    assert isinstance(result, AIMessage)
-    assert modified_request is not None
-    # Truncation modifies messages inline
-    cleaned_messages = modified_request.messages
-
-    first_ai_msg = cleaned_messages[0]
-    assert first_ai_msg.tool_calls[0]["name"] == "edit_file"
-    assert first_ai_msg.tool_calls[0]["args"]["old_string"] == "a" * 20 + "...(argument truncated)"
-    assert first_ai_msg.tool_calls[0]["args"]["new_string"] == "b" * 20 + "...(argument truncated)"
-
-
-def test_truncate_ignores_other_tool_calls() -> None:
-    """Test that tool calls other than write_file and edit_file are not affected."""
-    backend = MockBackend()
-    mock_model = make_mock_model()
-
-    middleware = SummarizationMiddleware(
-        model=mock_model,
-        backend=backend,
-        trigger=("messages", 100),
-        truncate_args_settings={
-            "trigger": ("messages", 5),
-            "keep": ("messages", 2),
-            "max_length": 50,
-        },
-    )
-
-    large_content = "x" * 200
-
-    messages = [
-        AIMessage(
-            content="",
-            id="a1",
-            tool_calls=[
-                {
-                    "id": "tc1",
-                    "name": "read_file",
-                    "args": {"file_path": "/test.txt", "content": large_content},
-                }
-            ],
-        ),
-        ToolMessage(content="File content", tool_call_id="tc1", id="t1"),
-        HumanMessage(content="Request 1", id="h1"),
-        AIMessage(content="Response 1", id="a2"),
-        HumanMessage(content="Request 2", id="h2"),
-        AIMessage(content="Response 2", id="a3"),
-    ]
-
-    state = {"messages": messages}
-    runtime = make_mock_runtime()
-
-    result, modified_request = call_wrap_model_call(middleware, state, runtime)
-
-    # Should return AIMessage since read_file is not cleaned (no truncation)
-    assert isinstance(result, AIMessage)
-    assert modified_request is not None
-
-    # Verify read_file args are unchanged
-    first_msg = modified_request.messages[0]
-    assert isinstance(first_msg, AIMessage)
-    assert first_msg.tool_calls[0]["args"]["content"] == large_content
-
-
-def test_truncate_respects_recent_messages() -> None:
-    """Test that recent messages are not cleaned."""
-    backend = MockBackend()
-    mock_model = make_mock_model()
-
-    middleware = SummarizationMiddleware(
-        model=mock_model,
-        backend=backend,
-        trigger=("messages", 100),
-        truncate_args_settings={
-            "trigger": ("messages", 5),
-            "keep": ("messages", 4),  # Keep last 4 messages
-            "max_length": 100,
-        },
-    )
-
-    large_content = "x" * 200
-
-    messages = [
-        HumanMessage(content="Request 1", id="h1"),
-        AIMessage(content="Response 1", id="a1"),
-        # Recent message with write_file (should NOT be cleaned - it's in the last 4)
-        AIMessage(
-            content="",
-            id="a2",
-            tool_calls=[
-                {
-                    "id": "tc1",
-                    "name": "write_file",
-                    "args": {"file_path": "/test.txt", "content": large_content},
-                }
-            ],
-        ),
-        ToolMessage(content="File written", tool_call_id="tc1", id="t1"),
-        HumanMessage(content="Request 2", id="h2"),
-        AIMessage(content="Response 2", id="a3"),
-    ]
-
-    state = {"messages": messages}
-    runtime = make_mock_runtime()
-
-    result, modified_request = call_wrap_model_call(middleware, state, runtime)
-
-    # No truncation should happen since the tool call is in the keep window (last 4 messages)
-    assert isinstance(result, AIMessage)
-    assert modified_request is not None
-
-    # Verify the write_file content is unchanged
-    write_file_msg = modified_request.messages[2]
-    assert isinstance(write_file_msg, AIMessage)
-    assert write_file_msg.tool_calls[0]["args"]["content"] == large_content
-
-
-def test_truncate_with_token_keep_policy() -> None:
-    """Test truncation with token-based keep policy."""
-    backend = MockBackend()
-    mock_model = make_mock_model()
-
-    # Custom token counter that returns predictable counts
-    def simple_token_counter(msgs: list) -> int:
-        return len(msgs) * 100  # 100 tokens per message
-
-    middleware = SummarizationMiddleware(
-        model=mock_model,
-        backend=backend,
-        trigger=("messages", 100),
-        truncate_args_settings={
-            "trigger": ("messages", 5),
-            "keep": ("tokens", 250),  # Keep ~2-3 messages
-            "max_length": 100,
-        },
-        token_counter=simple_token_counter,
-    )
-
-    large_content = "x" * 200
-
-    messages = [
-        AIMessage(
-            content="",
-            id="a1",
-            tool_calls=[
-                {
-                    "id": "tc1",
-                    "name": "write_file",
-                    "args": {"file_path": "/test.txt", "content": large_content},
-                }
-            ],
-        ),
-        ToolMessage(content="File written", tool_call_id="tc1", id="t1"),
-        HumanMessage(content="Request 1", id="h1"),
-        AIMessage(content="Response 1", id="a2"),
-        HumanMessage(content="Request 2", id="h2"),
-        AIMessage(content="Response 2", id="a3"),
-    ]
-
-    state = {"messages": messages}
-    runtime = make_mock_runtime()
-
-    result, modified_request = call_wrap_model_call(middleware, state, runtime)
-
-    # Truncation only - returns AIMessage (ModelResponse)
-    assert isinstance(result, AIMessage)
-    assert modified_request is not None
-    # Truncation modifies messages inline
-    cleaned_messages = modified_request.messages
-
-    # First message should be cleaned since it's outside the token window
-    first_ai_msg = cleaned_messages[0]
-    assert first_ai_msg.tool_calls[0]["args"]["content"] == "x" * 20 + "...(argument truncated)"
-
-
-def test_truncate_with_fraction_trigger_and_keep() -> None:
-    """Test truncation with fraction-based trigger and keep policy."""
-    backend = MockBackend()
-    mock_model = make_mock_model()
-    mock_model.profile = {"max_input_tokens": 1000}
-
-    # Custom token counter: 200 tokens per message
-    def token_counter(msgs: list) -> int:
-        return len(msgs) * 200
-
-    middleware = SummarizationMiddleware(
-        model=mock_model,
-        backend=backend,
-        trigger=("messages", 100),  # High threshold for summarization
-        truncate_args_settings={
-            "trigger": ("fraction", 0.5),  # Trigger at 50% of 1000 = 500 tokens
-            "keep": ("fraction", 0.2),  # Keep 20% of 1000 = 200 tokens (~1 message)
-            "max_length": 100,
-        },
-        token_counter=token_counter,
-    )
-
-    large_content = "x" * 200
-
-    messages = [
-        AIMessage(
-            content="",
-            id="a1",
-            tool_calls=[
-                {
-                    "id": "tc1",
-                    "name": "write_file",
-                    "args": {"file_path": "/test.txt", "content": large_content},
-                }
-            ],
-        ),
-        ToolMessage(content="File written", tool_call_id="tc1", id="t1"),
-        HumanMessage(content="Message 1", id="h1"),
-    ]
-
-    state = {"messages": messages}
-    runtime = make_mock_runtime()
-
-    result, modified_request = call_wrap_model_call(middleware, state, runtime)
-
-    # Should trigger truncation: 3 messages * 200 = 600 tokens > 500 threshold
-    # Should keep only ~200 tokens (1 message) from the end
-    # So first 2 messages should be in truncation zone
-    # Truncation only - returns AIMessage (ModelResponse)
-    assert isinstance(result, AIMessage)
-    assert modified_request is not None
-    # Truncation modifies messages inline
-    cleaned_messages = modified_request.messages
-    first_ai_msg = cleaned_messages[0]
-    assert first_ai_msg.tool_calls[0]["args"]["content"] == "x" * 20 + "...(argument truncated)"
-
-
-def test_truncate_before_summarization() -> None:
-    """Test that truncation happens before summarization."""
-    backend = MockBackend()
-    mock_model = make_mock_model(summary_response="Test summary")
-
-    middleware = SummarizationMiddleware(
-        model=mock_model,
-        backend=backend,
-        trigger=("messages", 10),  # Trigger summarization
-        keep=("messages", 2),
-        truncate_args_settings={
-            "trigger": ("messages", 5),
-            "keep": ("messages", 3),
-            "max_length": 100,
-        },
-    )
-
-    large_content = "x" * 200
-
-    messages = [
-        # Old message that will be cleaned and summarized
-        AIMessage(
-            content="",
-            id="a1",
-            tool_calls=[
-                {
-                    "id": "tc1",
-                    "name": "write_file",
-                    "args": {"file_path": "/test.txt", "content": large_content},
-                }
-            ],
-        ),
-        ToolMessage(content="File written", tool_call_id="tc1", id="t1"),
-    ] + [HumanMessage(content=f"Message {i}", id=f"h{i}") for i in range(10)]
-
-    state = {"messages": messages}
-    runtime = make_mock_runtime()
-
-    result, modified_request = call_wrap_model_call(middleware, state, runtime)
-
-    assert isinstance(result, ExtendedModelResponse)
-    assert result.command is not None
-    assert result.command.update is not None
-    assert modified_request is not None
-
-    # Should have triggered both truncation and summarization
-    # Backend should have received a write call for offloading
-    assert len(backend.write_calls) == 1
-
-    # Result should contain summary message
-    new_messages = modified_request.messages
-    assert any("summary" in str(msg.content).lower() for msg in new_messages)
-
-
-def test_truncate_without_summarization() -> None:
-    """Test that truncation can happen independently of summarization."""
-    backend = MockBackend()
-    mock_model = make_mock_model()
-
-    middleware = SummarizationMiddleware(
-        model=mock_model,
-        backend=backend,
-        trigger=("messages", 100),  # High threshold, no summarization
-        truncate_args_settings={
-            "trigger": ("messages", 5),
-            "keep": ("messages", 2),
-            "max_length": 100,
-        },
-    )
-
-    large_content = "x" * 200
-
-    messages = [
-        AIMessage(
-            content="",
-            id="a1",
-            tool_calls=[
-                {
-                    "id": "tc1",
-                    "name": "write_file",
-                    "args": {"file_path": "/test.txt", "content": large_content},
-                }
-            ],
-        ),
-        ToolMessage(content="File written", tool_call_id="tc1", id="t1"),
-        HumanMessage(content="Request 1", id="h1"),
-        AIMessage(content="Response 1", id="a2"),
-        HumanMessage(content="Request 2", id="h2"),
-        AIMessage(content="Response 2", id="a3"),
-    ]
-
-    state = {"messages": messages}
-    runtime = make_mock_runtime()
-
-    result, modified_request = call_wrap_model_call(middleware, state, runtime)
-
-    # Truncation only - returns AIMessage (ModelResponse)
-    assert isinstance(result, AIMessage)
-    assert modified_request is not None
-
-    # No backend write (no summarization)
-    assert len(backend.write_calls) == 0
-
-    # But truncation should have happened
-    # Truncation modifies messages inline
-    cleaned_messages = modified_request.messages
-    first_ai_msg = cleaned_messages[0]
-    assert first_ai_msg.tool_calls[0]["args"]["content"] == "x" * 20 + "...(argument truncated)"
-
-
-def test_truncate_preserves_small_arguments() -> None:
-    """Test that small arguments are not truncated even in old messages."""
-    backend = MockBackend()
-    mock_model = make_mock_model()
-
-    middleware = SummarizationMiddleware(
-        model=mock_model,
-        backend=backend,
-        trigger=("messages", 100),
-        truncate_args_settings={
-            "trigger": ("messages", 5),
-            "keep": ("messages", 2),
-            "max_length": 100,
-        },
-    )
-
-    small_content = "short"
-
-    messages = [
-        AIMessage(
-            content="",
-            id="a1",
-            tool_calls=[
-                {
-                    "id": "tc1",
-                    "name": "write_file",
-                    "args": {"file_path": "/test.txt", "content": small_content},
-                }
-            ],
-        ),
-        ToolMessage(content="File written", tool_call_id="tc1", id="t1"),
-        HumanMessage(content="Request 1", id="h1"),
-        AIMessage(content="Response 1", id="a2"),
-        HumanMessage(content="Request 2", id="h2"),
-        AIMessage(content="Response 2", id="a3"),
-    ]
-
-    state = {"messages": messages}
-    runtime = make_mock_runtime()
-
-    result, modified_request = call_wrap_model_call(middleware, state, runtime)
-
-    # No modification should happen since content is small
-    assert isinstance(result, AIMessage)
-    assert modified_request is not None
-
-    # Verify the content is unchanged
-    first_msg = modified_request.messages[0]
-    assert isinstance(first_msg, AIMessage)
-    assert first_msg.tool_calls[0]["args"]["content"] == small_content
-
-
-def test_truncate_mixed_tool_calls() -> None:
-    """Test that only write_file and edit_file are cleaned in a message with multiple tool calls."""
-    backend = MockBackend()
-    mock_model = make_mock_model()
-
-    middleware = SummarizationMiddleware(
-        model=mock_model,
-        backend=backend,
-        trigger=("messages", 100),
-        truncate_args_settings={
-            "trigger": ("messages", 5),
-            "keep": ("messages", 2),
-            "max_length": 50,
-        },
-    )
-
-    large_content = "x" * 200
-
-    messages = [
-        AIMessage(
-            content="",
-            id="a1",
-            tool_calls=[
-                {
-                    "id": "tc1",
-                    "name": "read_file",
-                    "args": {"file_path": "/test.txt"},
-                },
-                {
-                    "id": "tc2",
-                    "name": "write_file",
-                    "args": {"file_path": "/output.txt", "content": large_content},
-                },
-                {
-                    "id": "tc3",
-                    "name": "shell",
-                    "args": {"command": "ls -la"},
-                },
-            ],
-        ),
-        ToolMessage(content="File content", tool_call_id="tc1", id="t1"),
-        ToolMessage(content="File written", tool_call_id="tc2", id="t2"),
-        ToolMessage(content="Output", tool_call_id="tc3", id="t3"),
-        HumanMessage(content="Request 1", id="h1"),
-        AIMessage(content="Response 1", id="a2"),
-        HumanMessage(content="Request 2", id="h2"),
-        AIMessage(content="Response 2", id="a3"),
-    ]
-
-    state = {"messages": messages}
-    runtime = make_mock_runtime()
-
-    result, modified_request = call_wrap_model_call(middleware, state, runtime)
-
-    # Truncation only - returns AIMessage (ModelResponse)
-    assert isinstance(result, AIMessage)
-    assert modified_request is not None
-    # Truncation modifies messages inline
-    cleaned_messages = modified_request.messages
-
-    first_ai_msg = cleaned_messages[0]
-    assert len(first_ai_msg.tool_calls) == 3
-
-    # read_file should be unchanged
-    assert first_ai_msg.tool_calls[0]["name"] == "read_file"
-    assert first_ai_msg.tool_calls[0]["args"]["file_path"] == "/test.txt"
-
-    # write_file should be cleaned
-    assert first_ai_msg.tool_calls[1]["name"] == "write_file"
-    assert first_ai_msg.tool_calls[1]["args"]["content"] == "x" * 20 + "...(argument truncated)"
-
-    # shell should be unchanged
-    assert first_ai_msg.tool_calls[2]["name"] == "shell"
-    assert first_ai_msg.tool_calls[2]["args"]["command"] == "ls -la"
-
-
-def test_truncate_custom_truncation_text() -> None:
-    """Test that custom truncation text is used."""
-    backend = MockBackend()
-    mock_model = make_mock_model()
-
-    middleware = SummarizationMiddleware(
-        model=mock_model,
-        backend=backend,
-        trigger=("messages", 100),
-        truncate_args_settings={
-            "trigger": ("messages", 5),
-            "keep": ("messages", 2),
-            "max_length": 50,
-            "truncation_text": "[TRUNCATED]",
-        },
-    )
-
-    large_content = "y" * 100
-
-    messages = [
-        AIMessage(
-            content="",
-            id="a1",
-            tool_calls=[
-                {
-                    "id": "tc1",
-                    "name": "write_file",
-                    "args": {"file_path": "/test.txt", "content": large_content},
-                }
-            ],
-        ),
-        ToolMessage(content="File written", tool_call_id="tc1", id="t1"),
-        HumanMessage(content="Request 1", id="h1"),
-        AIMessage(content="Response 1", id="a2"),
-        HumanMessage(content="Request 2", id="h2"),
-        AIMessage(content="Response 2", id="a3"),
-    ]
-
-    state = {"messages": messages}
-    runtime = make_mock_runtime()
-
-    result, modified_request = call_wrap_model_call(middleware, state, runtime)
-
-    # Truncation only - returns AIMessage (ModelResponse)
-    assert isinstance(result, AIMessage)
-    assert modified_request is not None
-    # Truncation modifies messages inline
-    cleaned_messages = modified_request.messages
-
-    first_ai_msg = cleaned_messages[0]
-    assert first_ai_msg.tool_calls[0]["args"]["content"] == "y" * 20 + "[TRUNCATED]"
-
-
-@pytest.mark.anyio
-async def test_truncate_async_works() -> None:
-    """Test that async argument truncation works correctly."""
-    backend = MockBackend()
-    mock_model = make_mock_model()
-
-    middleware = SummarizationMiddleware(
-        model=mock_model,
-        backend=backend,
-        trigger=("messages", 100),
-        truncate_args_settings={
-            "trigger": ("messages", 5),
-            "keep": ("messages", 2),
-            "max_length": 100,
-        },
-    )
-
-    large_content = "x" * 200
-
-    messages = [
-        AIMessage(
-            content="",
-            id="a1",
-            tool_calls=[
-                {
-                    "id": "tc1",
-                    "name": "write_file",
-                    "args": {"file_path": "/test.txt", "content": large_content},
-                }
-            ],
-        ),
-        ToolMessage(content="File written", tool_call_id="tc1", id="t1"),
-        HumanMessage(content="Request 1", id="h1"),
-        AIMessage(content="Response 1", id="a2"),
-        HumanMessage(content="Request 2", id="h2"),
-        AIMessage(content="Response 2", id="a3"),
-    ]
-
-    state = {"messages": messages}
-    runtime = make_mock_runtime()
-
-    result, modified_request = await call_awrap_model_call(middleware, state, runtime)
-
-    # Truncation only - returns AIMessage (ModelResponse)
-    assert isinstance(result, AIMessage)
-    assert modified_request is not None
-    # Truncation modifies messages inline
-    cleaned_messages = modified_request.messages
-
-    first_ai_msg = cleaned_messages[0]
-    assert first_ai_msg.tool_calls[0]["args"]["content"] == "x" * 20 + "...(argument truncated)"
 
 
 # -----------------------------------------------------------------------------
@@ -2758,7 +2017,7 @@ def _after_write_middleware(**settings: Any) -> SummarizationMiddleware:
         model=make_mock_model(),
         backend=MockBackend(),
         trigger=("messages", 100),
-        truncate_args_settings={"when": "after_write", "max_length": 100, **settings},
+        truncate_args_settings={"max_length": 100, **settings},
     )
 
 
@@ -2769,11 +2028,10 @@ def _large_arg(message: BaseMessage) -> str:
 
 
 @pytest.mark.parametrize("name", ["write_file", "edit_file"])
-@pytest.mark.parametrize("settings", [{}, {"trigger": ("messages", 100), "keep": ("messages", 50)}], ids=["no_trigger", "trigger_not_reached"])
-def test_after_write_truncation_sends_and_saves_stub(name: str, settings: dict[str, Any]) -> None:
+def test_after_write_truncation_sends_and_saves_stub(name: str) -> None:
     messages = _write_turn(name=name)
 
-    result, request = call_wrap_model_call(_after_write_middleware(**settings), {"messages": messages}, make_mock_runtime())
+    result, request = call_wrap_model_call(_after_write_middleware(), {"messages": messages}, make_mock_runtime())
 
     assert request is not None
     assert _large_arg(request.messages[1]) == _ARG_STUB
@@ -2956,7 +2214,7 @@ def test_after_write_truncation_is_saved_with_a_new_summary() -> None:
         backend=MockBackend(),
         trigger=("messages", 5),
         keep=("messages", 2),
-        truncate_args_settings={"when": "after_write", "max_length": 100},
+        truncate_args_settings={"max_length": 100},
     )
     messages = [HumanMessage(content="Earlier request", id="h0"), AIMessage(content="Earlier reply", id="a0"), *_write_turn()]
 
@@ -2970,38 +2228,43 @@ def test_after_write_truncation_is_saved_with_a_new_summary() -> None:
     assert _large_arg(update["messages"][0]) == _ARG_STUB
 
 
-@pytest.mark.parametrize("when", [None, "on_trigger"])
-def test_on_trigger_truncation_is_not_saved(when: str | None) -> None:
-    """Without `when="after_write"`, a recent write stays whole and nothing is written to state."""
-    settings: dict[str, Any] = {"trigger": ("messages", 5), "keep": ("messages", 2), "max_length": 100}
-    if when is not None:
-        settings["when"] = when
-    middleware = SummarizationMiddleware(
-        model=make_mock_model(),
-        backend=MockBackend(),
-        trigger=("messages", 100),
-        truncate_args_settings=settings,
-    )
-    recent = _write_turn()
-    old = [*recent, AIMessage(content="Done", id="a2"), HumanMessage(content="Next", id="h2"), AIMessage(content="Reply", id="a3")]
+def test_after_write_truncation_keeps_the_file_path_small_arguments_and_other_tools() -> None:
+    long_path = "/" + "p" * 150
+    messages: list[BaseMessage] = [
+        HumanMessage(content="Write files", id="h1"),
+        AIMessage(
+            content="",
+            id="a1",
+            tool_calls=[
+                {"id": "tc1", "name": "write_file", "args": {"file_path": long_path, "content": _LARGE_ARG}},
+                {"id": "tc2", "name": "write_file", "args": {"file_path": "/small.txt", "content": "small"}},
+                {"id": "tc3", "name": "grep", "args": {"pattern": _LARGE_ARG}},
+            ],
+        ),
+        ToolMessage(content="Updated file", tool_call_id="tc1", id="t1"),
+        ToolMessage(content="Updated file", tool_call_id="tc2", id="t2"),
+        ToolMessage(content="No matches", tool_call_id="tc3", id="t3"),
+    ]
 
-    recent_result, recent_request = call_wrap_model_call(middleware, {"messages": recent}, make_mock_runtime())
-    old_result, old_request = call_wrap_model_call(middleware, {"messages": old}, make_mock_runtime())
+    _, request = call_wrap_model_call(_after_write_middleware(truncation_text="[cut]"), {"messages": messages}, make_mock_runtime())
 
-    assert recent_request is not None
-    assert _large_arg(recent_request.messages[1]) == _LARGE_ARG
-    assert isinstance(recent_result, AIMessage)
-    assert old_request is not None
-    assert _large_arg(old_request.messages[1]) == _ARG_STUB
-    assert isinstance(old_result, AIMessage)
+    assert request is not None
+    sent = request.messages[1]
+    assert isinstance(sent, AIMessage)
+    assert [call["args"] for call in sent.tool_calls] == [
+        {"file_path": long_path, "content": "x" * 20 + "[cut]"},
+        {"file_path": "/small.txt", "content": "small"},
+        {"pattern": _LARGE_ARG},
+    ]
 
 
-def test_truncate_args_settings_rejects_unknown_when() -> None:
-    with pytest.raises(ValueError, match="when"):
+@pytest.mark.parametrize("removed", ["trigger", "keep"])
+def test_truncate_args_settings_rejects_removed_keys(removed: str) -> None:
+    with pytest.raises(TypeError, match=removed):
         SummarizationMiddleware(
             model=make_mock_model(),
             backend=MockBackend(),
-            truncate_args_settings={"when": "sometimes"},
+            truncate_args_settings=cast("Any", {removed: ("messages", 20)}),
         )
 
 
@@ -3636,17 +2899,14 @@ class TestTokenCountingEfficiency:
 
         def counting_token_counter(_messages: list[BaseMessage], **_kwargs: Any) -> int:
             calls["count"] += 1
-            return 10  # Far below every trigger: no truncation, no summarization.
+            return 10  # Far below the summarization trigger: nothing is summarized.
 
         middleware = SummarizationMiddleware(
             model=make_mock_model(),
             backend=MockBackend(),
             trigger=("tokens", 1_000_000),
             token_counter=counting_token_counter,
-            truncate_args_settings={
-                "trigger": ("tokens", 1_000_000),
-                "keep": ("messages", 2),
-            },
+            truncate_args_settings={"max_length": 100},
         )
         return middleware, calls
 
@@ -3667,84 +2927,6 @@ class TestTokenCountingEfficiency:
 
         assert captured_request is not None  # Handler ran; nothing was summarized.
         assert calls["count"] == 1
-
-    def _make_truncating_counting_middleware(
-        self,
-    ) -> tuple[SummarizationMiddleware, dict[str, int]]:
-        """Middleware whose truncation trigger fires but summarization never does.
-
-        Truncating tool-call args shrinks the message set, so the count must be
-        refreshed afterward before the summarization check; this middleware
-        exercises that recount branch.
-        """
-        calls = {"count": 0}
-
-        def counting_token_counter(_messages: list[BaseMessage], **_kwargs: Any) -> int:
-            calls["count"] += 1
-            return 10  # Far below the summarization trigger: nothing is summarized.
-
-        middleware = SummarizationMiddleware(
-            model=make_mock_model(),
-            backend=MockBackend(),
-            trigger=("messages", 100),  # High: no summarization.
-            token_counter=counting_token_counter,
-            truncate_args_settings={
-                "trigger": ("messages", 5),  # Low: truncation fires.
-                "keep": ("messages", 2),
-                "max_length": 100,
-            },
-        )
-        return middleware, calls
-
-    def _truncatable_state(self) -> "AgentState[Any]":
-        """A conversation whose old `write_file` arg is large enough to truncate."""
-        messages = [
-            AIMessage(
-                content="",
-                id="a1",
-                tool_calls=[
-                    {
-                        "id": "tc1",
-                        "name": "write_file",
-                        "args": {"file_path": "/test.txt", "content": "x" * 200},
-                    }
-                ],
-            ),
-            ToolMessage(content="File written", tool_call_id="tc1", id="t1"),
-            HumanMessage(content="Request 1", id="h1"),
-            AIMessage(content="Response 1", id="a2"),
-            HumanMessage(content="Request 2", id="h2"),
-            AIMessage(content="Response 2", id="a3"),
-        ]
-        return cast("AgentState[Any]", {"messages": messages})
-
-    def test_token_counter_recounts_when_truncation_modifies_messages(self) -> None:
-        middleware, calls = self._make_truncating_counting_middleware()
-
-        _, captured_request = call_wrap_model_call(middleware, self._truncatable_state(), make_mock_runtime())
-
-        assert captured_request is not None  # Handler ran; nothing was summarized.
-        # Truncation changed the message set, so the count is refreshed:
-        # once before truncation, once after.
-        assert calls["count"] == 2
-        # Confirm the modify path was genuinely taken (not a vacuous recount).
-        first_ai = captured_request.messages[0]
-        assert isinstance(first_ai, AIMessage)
-        assert first_ai.tool_calls[0]["args"]["content"] == "x" * 20 + "...(argument truncated)"
-
-    async def test_token_counter_recounts_when_truncation_modifies_messages_async(self) -> None:
-        middleware, calls = self._make_truncating_counting_middleware()
-
-        _, captured_request = await call_awrap_model_call(middleware, self._truncatable_state(), make_mock_runtime())
-
-        assert captured_request is not None  # Handler ran; nothing was summarized.
-        # Truncation changed the message set, so the count is refreshed:
-        # once before truncation, once after.
-        assert calls["count"] == 2
-        # Confirm the modify path was genuinely taken (not a vacuous recount).
-        first_ai = captured_request.messages[0]
-        assert isinstance(first_ai, AIMessage)
-        assert first_ai.tool_calls[0]["args"]["content"] == "x" * 20 + "...(argument truncated)"
 
 
 class _OpaqueCounter:
@@ -3825,7 +3007,7 @@ class TestTokenCounterToolsProbe:
             backend=MockBackend(),
             trigger=("tokens", 1_000_000),
             token_counter=counter,
-            truncate_args_settings={"trigger": ("tokens", 1_000_000), "keep": ("messages", 2)},
+            truncate_args_settings={"max_length": 100},
         )
 
     def test_in_body_typeerror_propagates_sync(self) -> None:

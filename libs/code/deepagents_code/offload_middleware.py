@@ -1116,15 +1116,11 @@ class CLICompactionMiddleware(SummarizationToolMiddleware):
             The prepared request, or `None` when threshold compaction will not
                 run.
         """
+        request, _ = summarization._truncate_written_args(request)
         messages = summarization._get_effective_messages(request)
         tokens = summarization._count_tokens(
             messages, request.system_message, request.tools
         )
-        messages, modified = summarization._truncate_args(messages, tokens)
-        if modified:
-            tokens = summarization._count_tokens(
-                messages, request.system_message, request.tools
-            )
         if (
             not summarization._should_summarize(messages, tokens)
             or summarization._determine_cutoff_index(messages) <= 0
