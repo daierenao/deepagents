@@ -627,7 +627,7 @@ class ContextHubBackend(BackendProtocol):
         needle = pattern.casefold() if ignore_case else pattern
 
         for file_path, content in cache.items():
-            if prefix and not file_path.startswith(prefix):
+            if prefix and file_path != prefix and not file_path.startswith(f"{prefix}/"):
                 continue
             if glob_re is not None and not glob_re.match(os.path.normcase(file_path)):
                 continue

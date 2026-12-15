@@ -500,6 +500,35 @@ def test_grep_with_path_prefix() -> None:
     assert paths == {"/memories/a.md"}
 
 
+@pytest.mark.parametrize("path", ["/memories", "/memories/"])
+def test_grep_with_path_prefix_matches_whole_path_components(path: str) -> None:
+    """A scoped grep excludes files whose names merely share the path prefix."""
+    backend, _ = _make_backend(
+        **{
+            "memories/notes.md": FileEntry(type="file", content="hello"),
+            "memories_archive/old.md": FileEntry(type="file", content="hello"),
+            "memoriesx.md": FileEntry(type="file", content="hello"),
+        }
+    )
+    result = backend.grep("hello", path=path)
+    assert result.matches is not None
+    assert [m["path"] for m in result.matches] == ["/memories/notes.md"]
+
+
+def test_grep_with_file_path_searches_only_that_file() -> None:
+    """A path naming one file does not also match sibling names sharing its prefix."""
+    backend, _ = _make_backend(
+        **{
+            "memories/notes.md": FileEntry(type="file", content="hello"),
+            "memories/notes.md.bak": FileEntry(type="file", content="hello"),
+            "memories/notes.md2": FileEntry(type="file", content="hello"),
+        }
+    )
+    result = backend.grep("hello", path="/memories/notes.md")
+    assert result.matches is not None
+    assert [m["path"] for m in result.matches] == ["/memories/notes.md"]
+
+
 def test_grep_with_glob_filter() -> None:
     """`grep` honors the glob filter via the precompiled, hoisted matcher."""
     backend, _ = _make_backend(
