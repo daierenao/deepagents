@@ -2,6 +2,14 @@
 
 # Deep Agents Code Changelog
 
+## [0.2.27](https://github.com/langchain-ai/deepagents/compare/deepagents-code==0.2.26...deepagents-code==0.2.27) (2026-12-15)
+
+
+### Bug Fixes
+
+* **code:** default OpenAI Auto classifier to gpt-6-luna ([#8492](https://github.com/langchain-ai/deepagents/issues/8492)) ([4e2856d](https://github.com/langchain-ai/deepagents/commit/4e2856d3a4ad37180a0bb9aab552579569f86ba5))
+* **code:** re-derive default Auto classifier on provider switch ([#8489](https://github.com/langchain-ai/deepagents/issues/8489)) ([567561b](https://github.com/langchain-ai/deepagents/commit/567561b516c1c7546cac582fff4b92b33468680f))
+
 ## [0.2.26](https://github.com/langchain-ai/deepagents/compare/deepagents-code==0.2.25...deepagents-code==0.2.26) (2026-12-14)
 
 ### Features
